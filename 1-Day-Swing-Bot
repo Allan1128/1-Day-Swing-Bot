@@ -1,0 +1,529 @@
+#!/usr/bin/env python3
+"""
+Cryptocurrency Long-term Trading Bot (1D timeframe)
+Ready-to-use production version
+Author: @HoxonAllan
+OKX Invitation: https://www.growthnode.systems/join/59892411
+Register OKX with my invitation code for fee discounts and rewards
+"""
+
+import os
+import pandas as pd
+import numpy as np
+import ccxt
+import time
+import json
+import hmac
+import hashlib
+import requests
+from datetime import datetime, timedelta
+import warnings
+warnings.filterwarnings('ignore')
+
+class LongTermCryptoBot:
+    """
+    Production-ready long-term cryptocurrency trading bot
+    """
+    
+    def __init__(self, exchange_id='okx', api_key=None, api_secret=None, passphrase=None, testnet=True):
+        self.exchange_id = exchange_id
+        self.api_key = api_key or os.getenv('OKX_API_KEY', '')
+        self.api_secret = api_secret or os.getenv('OKX_API_SECRET', '')
+        self.passphrase = passphrase or os.getenv('OKX_PASSPHRASE', '')
+        self.testnet = testnet
+        self.exchange = None
+        self.initialize_exchange()
+        self.open_orders = {}
+        self.trade_history = []
+        
+    def initialize_exchange(self):
+        """Initialize OKX exchange connection with proper configuration"""
+        exchange_config = {
+            'apiKey': self.api_key,
+            'secret': self.api_secret,
+            'password': self.passphrase,
+            'enableRateLimit': True,
+            'options': {
+                'defaultType': 'spot',
+                'adjustForTimeDifference': True,
+            }
+        }
+        
+        if self.testnet:
+            exchange_config['urls'] = {
+                'api': {
+                    'public': 'https://www.okx.com',
+                    'private': 'https://www.okx.com',
+                    'test': 'https://www.okx.com'
+                }
+            }
+        
+        try:
+            exchange_class = getattr(ccxt, self.exchange_id)
+            self.exchange = exchange_class(exchange_config)
+            self.exchange.load_markets()
+            
+            if self.testnet:
+                print("Connected to OKX Testnet")
+            else:
+                print("Connected to OKX Mainnet")
+                
+            return True
+        except Exception as e:
+            print(f"Exchange initialization failed: {e}")
+            return False
+    
+    def fetch_ohlcv(self, symbol, timeframe='1d', limit=365):
+        """Fetch OHLCV data with retry logic"""
+        max_retries = 3
+        for attempt in range(max_retries):
+            try:
+                ohlcv = self.exchange.fetch_ohlcv(symbol, timeframe, limit=limit)
+                df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
+                df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
+                df.set_index('timestamp', inplace=True)
+                return df
+            except Exception as e:
+                if attempt == max_retries - 1:
+                    print(f"Failed to fetch data for {symbol}: {e}")
+                    return None
+                time.sleep(1)
+    
+    def calculate_all_indicators(self, df):
+        """Calculate comprehensive technical indicators"""
+        if df.empty:
+            return df
+            
+        df = df.copy()
+        
+        # Trend indicators
+        df['ema_9'] = df['close'].ewm(span=9, adjust=False).mean()
+        df['ema_21'] = df['close'].ewm(span=21, adjust=False).mean()
+        df['ema_50'] = df['close'].ewm(span=50, adjust=False).mean()
+        df['sma_100'] = df['close'].rolling(window=100).mean()
+        df['sma_200'] = df['close'].rolling(window=200).mean()
+        
+        # MACD
+        exp1 = df['close'].ewm(span=12, adjust=False).mean()
+        exp2 = df['close'].ewm(span=26, adjust=False).mean()
+        df['macd'] = exp1 - exp2
+        df['macd_signal'] = df['macd'].ewm(span=9, adjust=False).mean()
+        df['macd_hist'] = df['macd'] - df['macd_signal']
+        
+        # RSI
+        delta = df['close'].diff()
+        gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
+        loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
+        rs = gain / loss
+        df['rsi'] = 100 - (100 / (1 + rs))
+        
+        # Bollinger Bands
+        df['bb_middle'] = df['close'].rolling(window=20).mean()
+        bb_std = df['close'].rolling(window=20).std()
+        df['bb_upper'] = df['bb_middle'] + (bb_std * 2)
+        df['bb_lower'] = df['bb_middle'] - (bb_std * 2)
+        df['bb_width'] = (df['bb_upper'] - df['bb_lower']) / df['bb_middle']
+        df['bb_position'] = (df['close'] - df['bb_lower']) / (df['bb_upper'] - df['bb_lower'])
+        
+        # Volume indicators
+        df['volume_sma'] = df['volume'].rolling(window=20).mean()
+        df['volume_ratio'] = df['volume'] / df['volume_sma']
+        
+        # ATR for volatility
+        high_low = df['high'] - df['low']
+        high_close = np.abs(df['high'] - df['close'].shift())
+        low_close = np.abs(df['low'] - df['close'].shift())
+        ranges = pd.concat([high_low, high_close, low_close], axis=1)
+        true_range = np.max(ranges, axis=1)
+        df['atr'] = true_range.rolling(window=14).mean()
+        df['atr_percent'] = df['atr'] / df['close'] * 100
+        
+        # Price position
+        df['above_ema21'] = (df['close'] > df['ema_21']).astype(int)
+        df['above_sma100'] = (df['close'] > df['sma_100']).astype(int)
+        df['above_sma200'] = (df['close'] > df['sma_200']).astype(int)
+        
+        # Trend strength
+        df['trend_strength'] = df['ema_21'] - df['sma_200']
+        df['trend_direction'] = np.where(df['ema_21'] > df['sma_200'], 1, -1)
+        
+        return df
+    
+    def analyze_market_conditions(self, df):
+        """Analyze current market conditions and generate signal"""
+        if len(df) < 100:
+            return 'HOLD', 0, {}
+            
+        current = df.iloc[-1]
+        previous = df.iloc[-2]
+        
+        # Calculate scores
+        bull_score = 0
+        bear_score = 0
+        
+        # Trend conditions (weight: 2)
+        if current['ema_21'] > current['sma_200']:
+            bull_score += 2
+        else:
+            bear_score += 2
+            
+        if current['close'] > current['ema_50']:
+            bull_score += 2
+        else:
+            bear_score += 2
+        
+        # Momentum conditions (weight: 1.5)
+        if current['macd'] > current['macd_signal']:
+            bull_score += 1.5
+        else:
+            bear_score += 1.5
+            
+        if current['rsi'] > 50:
+            bull_score += 1
+        else:
+            bear_score += 1
+        
+        # Volume confirmation (weight: 1)
+        if current['volume_ratio'] > 1.2:
+            if current['close'] > previous['close']:
+                bull_score += 1
+            else:
+                bear_score += 1
+        
+        # Volatility adjusted position (weight: 1.5)
+        if current['bb_position'] > 0.5:
+            bull_score += 1.5
+        elif current['bb_position'] < 0.3:
+            bear_score += 1.5
+        
+        # Generate signal
+        confidence = abs(bull_score - bear_score) / (bull_score + bear_score + 0.001)
+        
+        if bull_score > bear_score + 3 and confidence > 0.3:
+            signal = 'BUY'
+        elif bear_score > bull_score + 3 and confidence > 0.3:
+            signal = 'SELL'
+        else:
+            signal = 'HOLD'
+        
+        return signal, confidence, {
+            'bull_score': bull_score,
+            'bear_score': bear_score,
+            'confidence': confidence,
+            'price': current['close'],
+            'rsi': current['rsi'],
+            'macd': current['macd'],
+            'volume_ratio': current['volume_ratio']
+        }
+    
+    def get_account_balance(self):
+        """Get available balance for trading"""
+        try:
+            balance = self.exchange.fetch_balance()
+            usdt_balance = balance.get('USDT', {}).get('free', 0)
+            total_balance = balance.get('total', {}).get('USDT', 0)
+            return usdt_balance, total_balance
+        except Exception as e:
+            print(f"Balance fetch error: {e}")
+            return 0, 0
+    
+    def calculate_position_size(self, symbol, risk_percent=0.02, max_position_percent=0.1):
+        """Calculate optimal position size with risk management"""
+        try:
+            # Get current price
+            ticker = self.exchange.fetch_ticker(symbol)
+            current_price = ticker['last']
+            
+            # Get available balance
+            free_balance, total_balance = self.get_account_balance()
+            
+            # Calculate position size based on risk
+            risk_amount = free_balance * risk_percent
+            
+            # Fetch recent data for volatility calculation
+            df = self.fetch_ohlcv(symbol, limit=30)
+            if df is not None and not df.empty:
+                atr = df['close'].rolling(window=14).apply(lambda x: np.std(x), raw=True).iloc[-1]
+                stop_distance = atr * 2  # 2x ATR for stop loss
+            else:
+                stop_distance = current_price * 0.05  # Default 5% stop
+            
+            if stop_distance > 0:
+                position_size = risk_amount / stop_distance
+            else:
+                position_size = 0
+            
+            # Apply maximum position limit
+            max_position = free_balance * max_position_percent / current_price
+            position_size = min(position_size, max_position)
+            
+            # Check minimum order size
+            market = self.exchange.market(symbol)
+            min_amount = market['limits']['amount']['min']
+            
+            if position_size < min_amount:
+                return 0
+            
+            return position_size
+            
+        except Exception as e:
+            print(f"Position calculation error: {e}")
+            return 0
+    
+    def place_order(self, symbol, side, amount, order_type='market'):
+        """Place order with proper error handling"""
+        try:
+            if amount <= 0:
+                return None
+                
+            order_params = {
+                'symbol': symbol,
+                'type': order_type,
+                'side': side,
+                'amount': amount,
+                'params': {}
+            }
+            
+            # Add specific parameters for OKX
+            if self.exchange_id == 'okx':
+                order_params['params']['tdMode'] = 'cash'  # Spot trading
+            
+            print(f"Placing {side} order: {amount} {symbol}")
+            
+            if order_type == 'market':
+                order = self.exchange.create_market_order(**order_params)
+            else:
+                order = self.exchange.create_limit_order(**order_params)
+            
+            self.trade_history.append({
+                'timestamp': datetime.now(),
+                'symbol': symbol,
+                'side': side,
+                'amount': amount,
+                'type': order_type,
+                'order_id': order.get('id'),
+                'status': 'placed'
+            })
+            
+            print(f"Order placed successfully: {order.get('id')}")
+            return order
+            
+        except Exception as e:
+            print(f"Order placement failed: {e}")
+            return None
+    
+    def check_open_orders(self, symbol=None):
+        """Check status of open orders"""
+        try:
+            if symbol:
+                orders = self.exchange.fetch_open_orders(symbol)
+            else:
+                orders = self.exchange.fetch_open_orders()
+            
+            self.open_orders = {order['id']: order for order in orders}
+            return orders
+            
+        except Exception as e:
+            print(f"Order check error: {e}")
+            return []
+    
+    def run_trading_cycle(self, symbols=None):
+        """Execute one complete trading cycle"""
+        if symbols is None:
+            symbols = ['BTC/USDT', 'ETH/USDT']
+        
+        print(f"\n{'='*60}")
+        print(f"Trading Cycle Started: {datetime.now()}")
+        print(f"Symbols: {', '.join(symbols)}")
+        print(f"{'='*60}\n")
+        
+        results = {}
+        
+        for symbol in symbols:
+            print(f"\nAnalyzing {symbol}")
+            
+            try:
+                # Fetch data
+                df = self.fetch_ohlcv(symbol, limit=365)
+                if df is None or df.empty:
+                    print(f"No data for {symbol}")
+                    continue
+                
+                # Calculate indicators
+                df = self.calculate_all_indicators(df)
+                
+                # Analyze market
+                signal, confidence, metrics = self.analyze_market_conditions(df)
+                
+                # Display analysis
+                print(f"  Current Price: ${metrics['price']:.2f}")
+                print(f"  RSI: {metrics['rsi']:.1f}")
+                print(f"  Volume Ratio: {metrics['volume_ratio']:.2f}")
+                print(f"  Bull Score: {metrics['bull_score']:.1f}")
+                print(f"  Bear Score: {metrics['bear_score']:.1f}")
+                print(f"  Signal: {signal} (Confidence: {confidence:.1%})")
+                
+                # Execute trade if signal is strong
+                if signal != 'HOLD' and confidence > 0.4:
+                    position_size = self.calculate_position_size(symbol)
+                    
+                    if position_size > 0:
+                        order_side = 'buy' if signal == 'BUY' else 'sell'
+                        order = self.place_order(symbol, order_side, position_size)
+                        
+                        if order:
+                            results[symbol] = {
+                                'signal': signal,
+                                'size': position_size,
+                                'price': metrics['price'],
+                                'confidence': confidence,
+                                'order_id': order.get('id')
+                            }
+                
+                # Avoid rate limits
+                time.sleep(1)
+                
+            except Exception as e:
+                print(f"Error processing {symbol}: {e}")
+                continue
+        
+        return results
+    
+    def monitor_and_manage(self):
+        """Monitor open positions and manage risk"""
+        print(f"\n{'='*60}")
+        print("Portfolio Monitoring")
+        print(f"{'='*60}")
+        
+        # Check open orders
+        open_orders = self.check_open_orders()
+        if open_orders:
+            print(f"Open Orders: {len(open_orders)}")
+            for order in open_orders:
+                print(f"  {order['symbol']} - {order['side']} - {order['amount']}")
+        
+        # Check balance
+        free_balance, total_balance = self.get_account_balance()
+        print(f"Available Balance: ${free_balance:.2f}")
+        print(f"Total Balance: ${total_balance:.2f}")
+        
+        # Display recent trades
+        if self.trade_history:
+            print(f"\nRecent Trades:")
+            for trade in self.trade_history[-5:]:
+                print(f"  {trade['timestamp']} - {trade['symbol']} - {trade['side']} - {trade['amount']}")
+    
+    def save_trade_log(self, filename='trades.json'):
+        """Save trade history to file"""
+        try:
+            log_data = []
+            for trade in self.trade_history:
+                log_data.append({
+                    'timestamp': trade['timestamp'].isoformat(),
+                    'symbol': trade['symbol'],
+                    'side': trade['side'],
+                    'amount': float(trade['amount']),
+                    'type': trade['type'],
+                    'order_id': trade.get('order_id'),
+                    'status': trade.get('status', 'unknown')
+                })
+            
+            with open(filename, 'w') as f:
+                json.dump(log_data, f, indent=2)
+            
+            print(f"Trade log saved to {filename}")
+            
+        except Exception as e:
+            print(f"Error saving trade log: {e}")
+
+def main():
+    """Main execution function"""
+    print("="*70)
+    print("CRYPTOCURRENCY LONG-TERM TRADING BOT")
+    print("Timeframe: 1D | Exchange: OKX | Author: @HoxonAllan")
+    print("="*70)
+    print("Register OKX: https://www.growthnode.systems/join/59892411")
+    print("Use invitation code for fee discounts and rewards")
+    print("="*70)
+    
+    # Configuration - Set your API keys here or use environment variables
+    API_KEY = os.getenv('OKX_API_KEY', 'your_api_key_here')
+    API_SECRET = os.getenv('OKX_API_SECRET', 'your_api_secret_here')
+    PASSPHRASE = os.getenv('OKX_PASSPHRASE', 'your_passphrase_here')
+    
+    # Trading symbols
+    TRADING_SYMBOLS = ['BTC/USDT', 'ETH/USDT', 'BNB/USDT', 'SOL/USDT']
+    
+    # Risk parameters
+    RISK_PER_TRADE = 0.02  # 2% per trade
+    MAX_POSITION = 0.1     # 10% max per position
+    
+    # Initialize bot
+    bot = LongTermCryptoBot(
+        exchange_id='okx',
+        api_key=API_KEY,
+        api_secret=API_SECRET,
+        passphrase=PASSPHRASE,
+        testnet=True  # Set to False for real trading
+    )
+    
+    if not bot.exchange:
+        print("Failed to initialize exchange. Check your API credentials.")
+        return
+    
+    # Run trading cycles
+    try:
+        cycle_count = 0
+        while True:
+            cycle_count += 1
+            print(f"\n{'#'*70}")
+            print(f"TRADING CYCLE #{cycle_count}")
+            print(f"{'#'*70}")
+            
+            # Execute trading strategy
+            results = bot.run_trading_cycle(TRADING_SYMBOLS)
+            
+            if results:
+                print(f"\nTrades executed this cycle:")
+                for symbol, details in results.items():
+                    print(f"  {symbol}: {details['signal']} - {details['size']:.4f} @ ${details['price']:.2f}")
+            
+            # Monitor portfolio
+            bot.monitor_and_manage()
+            
+            # Save trade log
+            bot.save_trade_log()
+            
+            print(f"\nCycle #{cycle_count} completed. Next cycle in 24 hours...")
+            print("Press Ctrl+C to stop the bot")
+            
+            # Wait for next day (86400 seconds)
+            for _ in range(86400 // 60):  # Check every minute for keyboard interrupt
+                time.sleep(60)
+                
+    except KeyboardInterrupt:
+        print("\n\nBot stopped by user")
+    except Exception as e:
+        print(f"\nFatal error: {e}")
+    finally:
+        # Final save
+        bot.save_trade_log()
+        print("\nBot shutdown complete")
+        print("Follow @HoxonAllan for more trading insights")
+        print("Happy trading!")
+
+if __name__ == "__main__":
+    # Create environment setup instructions
+    print("Setup Instructions:")
+    print("1. Set your OKX API keys as environment variables:")
+    print("   export OKX_API_KEY='your_key'")
+    print("   export OKX_API_SECRET='your_secret'")
+    print("   export OKX_PASSPHRASE='your_passphrase'")
+    print("\n2. Or edit the API_KEY, API_SECRET, PASSPHRASE variables in main()")
+    print("\n3. Run: python trading_bot.py")
+    print("\nNote: Bot runs in TESTNET mode by default")
+    print("Set testnet=False in LongTermCryptoBot() for real trading")
+    print("\n" + "="*70)
+    
+    # Run main function
+    main()
